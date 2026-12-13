@@ -118,6 +118,12 @@ vec4 sampleHurricaneField(
     1.0
   ) * clamp(0.78 + 0.22 * stormInt, 0.0, 1.0);
 
+#ifdef HURRICANE_TABLETOP
+  // Restore relief where the dense overcast hits the height ceiling. Reuse the
+  // billow noise and keep the tall inner wall around the eye.
+  topH *= 1.0 - 0.16 * (1.0 - eyewallRing) * (1.0 - smoothstep(0.20, 0.80, cauli));
+#endif
+
   // Flat dark storm base (~1050-1350 m, dipping slightly to ~900 m in eyewall) and billowing sculpted cloud tops
   float baseH = 0.02 + 0.045 * (1.0 - eyewallRing) + (cauli - 0.5) * 0.045;
   float topFadeSpan = mix(0.20, 0.12, cdo);
@@ -129,6 +135,13 @@ vec4 sampleHurricaneField(
   mainDens *= eyeMask;
 
   float dens = clamp(max(mainDens, tradeDens * eyeMask) + cirrusDens, 0.0, 1.0);
+#ifdef HURRICANE_TABLETOP
+  // Feather both the moving shell and the fixed plinth, including shadow samples.
+  // The field's existing horizontal noise keeps the contour stable between eyes.
+  float remaining = min(uMaxR - r, uClipHalf - max(abs(p.x), abs(p.z)));
+  float inset = clamp(0.5 + (isoFbm - 0.5) * 2.8, 0.0, 1.0) * 12000.0;
+  dens *= smoothstep(0.0, 18000.0, remaining - inset);
+#endif
   return vec4(dens, topH, eyewallRing * eyeMask, cirrusDens);
 }
 
@@ -207,6 +220,7 @@ uniform vec4 uFlashes[6];
 varying vec3 vLocalPos;
 varying vec3 vCamLocal;
 
+${tabletop ? '#define HURRICANE_TABLETOP' : ''}
 ${HURRICANE_CLOUD_COMMON}
 
 float sampleTerrainY(vec2 xz) {
@@ -335,12 +349,6 @@ void main() {
     vec4 fld = sampleHurricaneField(p, uEyePos, uEyeR, uStormInt, uTime, tNoise);
     float dens = fld.x;
 
-    // Smooth generous edge fade near Quest 3 tabletop plinth border
-    if (uClipHalf < 500000.0 && dens > 0.005) {
-      float edge = max(abs(p.x), abs(p.z));
-      dens *= smoothstep(uClipHalf, uClipHalf - 14000.0, edge);
-    }
-
     if (dens > 0.008) {
       if (!gotHit) { hitDist = t; gotHit = true; }
       float h = clamp((p.y - 950.0) / 11850.0, 0.0, 1.0);
@@ -366,6 +374,11 @@ void main() {
 
       vec3 ambLight = uSky * mix((0.58 + 0.28 * lookUpBoost) * underSculpt, 1.15, heightAO) + uBounce * (1.0 - heightAO) * 0.55;
       vec3 sunLight = uSunCol * 0.80 * max(sunTrans, eyeSpill * 0.22) * phase * powder * mix(0.24 + 0.22 * eyeSpill, 1.08, heightAO);
+      ${tabletop ? `
+      // Separate cool shadowed layers from warm, sun-facing turrets and the inner rim.
+      ambLight *= mix(vec3(0.76, 0.84, 0.95), vec3(1.0), heightAO * sunTrans);
+      sunLight *= mix(vec3(1.0), vec3(1.035, 1.015, 0.99), heightAO) * (1.0 + 0.16 * eyeSpill);
+      ` : ''}
       vec3 lit = cloudAlbedo * (ambLight + sunLight);
 
       // Internal 3D eyewall lightning flashes illuminating thick clouds from inside
@@ -395,7 +408,15 @@ void main() {
   float alpha = 1.0 - trans;
   if (alpha < 0.01) discard;
 
-  ${tabletop ? '' : `
+  ${tabletop ? `
+  // XR renders directly to the display. Roll off highlights once per ray, preserving
+  // hue and premultiplied alpha even at the transparent edges of the storm.
+  float peak = max(accum.r, max(accum.g, accum.b));
+  float knee = 0.55 * alpha;
+  float excess = max(peak - knee, 0.0);
+  float span = 0.45 * alpha;
+  accum *= (min(peak, knee) + span * excess / (span + excess)) / max(peak, 1e-6);
+  ` : `
   float fog = 1.0 - exp(-uFogD * uFogD * hitDist * hitDist);
   accum = mix(accum, uFogCol * alpha, fog);
   `}

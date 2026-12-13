@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createHurricaneCloudMesh } from './hurricane-clouds.mjs';
+import { createHurricaneCloudMesh } from './hurricane-clouds.mjs?v=20261213q1';
 
 export const DOCK_W = 1600;
 export const DOCK_H = 330;
@@ -732,7 +732,7 @@ export function createTabletop({
   const sun = new THREE.DirectionalLight(0xfff0d8, 3.6);
   sun.castShadow = false;
   scene.add(sun, sun.target);
-  const sunDirWorld = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(60), THREE.MathUtils.degToRad(220));
+  const sunDirLocal = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(60), THREE.MathUtils.degToRad(220));
 
   const domeX = dome?.x ?? (cx + 90);
   const domeZ = dome?.z ?? (cz - 60);
@@ -775,6 +775,7 @@ export function createTabletop({
 
     const bakeUniforms = {
       ...uniforms,
+      uSunDir: { value: sunDirLocal },
       uTableCenter: { value: new THREE.Vector2(cx, cz) },
       uTableSpan: { value: span },
       uBakeStep: { value: BAKE_STEP },
@@ -928,6 +929,11 @@ export function createTabletop({
           diffuseColor.rgb = baked.rgb * baked.rgb * 2.0 * mix(1.0, 0.92 + 0.16 * micro, landM);
           gNW = normalize(vNW + vec3(-mx, 0.0, -mz) * 0.38 * uExag * landM);
         `)
+        .replace('#include <roughnessmap_fragment>', /* glsl */`
+          #include <roughnessmap_fragment>
+          // Broaden the sun's reflection enough to avoid a pinprick glint in stereo.
+          roughnessFactor = mix(0.44, roughnessFactor, landM);
+        `)
         .replace('#include <emissivemap_fragment>', /* glsl */`
           #include <emissivemap_fragment>
           if (baked.a > 0.002) {
@@ -938,9 +944,11 @@ export function createTabletop({
         .replace('#include <normal_fragment_begin>', /* glsl */`
           #include <normal_fragment_begin>
           normal = normalize((viewMatrix * vec4(normalize(uTabletopNMat * gNW), 0.0)).xyz);
+          float grazing = 1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+          diffuseColor.rgb += vec3(0.012, 0.028, 0.045) * (1.0 - landM) * grazing * grazing;
         `);
     };
-    terrainMat.customProgramCacheKey = () => 'tabletop-fast-terrain-hurricane-v2';
+    terrainMat.customProgramCacheKey = () => 'tabletop-fast-terrain-hurricane-v3';
 
     const terrain = new THREE.Mesh(terrainGeom, terrainMat);
     terrain.frustumCulled = false;
@@ -1292,7 +1300,7 @@ export function createTabletop({
       uCamULocal: { value: new THREE.Vector3(0, 1, 0) },
       uCamBLocal: { value: new THREE.Vector3(0, 0, 1) },
       uCamPosLocal: { value: new THREE.Vector3(cx, 5000, cz + 10000) },
-      uSunDirLocal: { value: sunDirWorld.clone() },
+      uSunDirLocal: { value: sunDirLocal },
       uSunCol: { value: new THREE.Color(1.0, 0.93, 0.82).multiplyScalar(1.45) },
       uSky: { value: new THREE.Color(0.36, 0.40, 0.46) },
       uBounce: { value: new THREE.Color(0.14, 0.12, 0.10) },
@@ -1646,7 +1654,6 @@ export function createTabletop({
   let placed = false;
   let lastP = -1;
   let lastBakedSeq = -1;
-  let lastBakedHeightKey = '';
   let lastBakeAt = 0;
   let lastSmokeSeq = -1;
   let lastGlowSeq = -1;
@@ -2048,7 +2055,7 @@ export function createTabletop({
     if (!lm) return;
     lastLight = lightName;
     const deg = THREE.MathUtils.degToRad;
-    sunDirWorld.setFromSphericalCoords(1, deg(90 - lm.el), deg(lm.az));
+    sunDirLocal.setFromSphericalCoords(1, deg(90 - lm.el), deg(lm.az));
     sun.color.set(lm.col);
     sun.intensity = lightName === 'night' ? 1.15 : lightName === 'dusk' ? 3.1 : 3.7;
     hemi.color.set(lm.hs);
@@ -2655,7 +2662,6 @@ export function createTabletop({
     document.body.classList.add('in-xr');
     lastP = -1;
     lastBakedSeq = -1;
-    lastBakedHeightKey = '';
     lastSmokeSeq = -1;
     lastGlowSeq = -1;
     lastLight = '';
@@ -2678,22 +2684,20 @@ export function createTabletop({
     if (!session) return;
     const st = state();
 
-    if (st.light && st.light !== lastLight) {
+    const lightChanged = st.light && st.light !== lastLight;
+    if (lightChanged) {
       syncLighting(st.light);
     }
 
-    // Re-bake terrain cache only when timeline updates (512x512, height pass skipped when dome/era height unchanged)
+    // Dominica's DEM is static. Bake height and slopes once per session, then refresh only color.
     if (bakeTerrain) {
       const now = performance.now();
       const seq = st.seq ?? st.p;
-      if (lastBakedSeq !== seq && (lastBakedSeq === -1 || !st.playing || now - lastBakeAt > 120)) {
+      const firstBake = lastBakedSeq === -1;
+      if (firstBake || lightChanged || (lastBakedSeq !== seq && (!st.playing || now - lastBakeAt > 120))) {
+        bakeTerrain(firstBake);
         lastBakedSeq = seq;
         lastBakeAt = now;
-        const ps = uniforms.uParoxState?.value;
-        const hKey = ps ? `${ps.z.toFixed(4)}` : '';
-        const hDirty = hKey !== lastBakedHeightKey;
-        lastBakedHeightKey = hKey;
-        bakeTerrain(hDirty);
       }
     }
 
@@ -3150,6 +3154,8 @@ export function createTabletop({
     holder.updateMatrixWorld(true);
     _rotMat4.makeRotationFromQuaternion(holder.quaternion);
     tableNormalMat.value.setFromMatrix4(_rotMat4);
+    // Rotate the directional light with the map so clouds and slopes share a geographic sun.
+    sun.position.copy(sunDirLocal).applyQuaternion(holder.quaternion);
 
     if (tabletopEU && smoke?.upload && glow?.upload) {
       _invModel.copy(model.matrixWorld).invert();
@@ -3163,7 +3169,6 @@ export function createTabletop({
       tabletopEU.uCamULocal.value.copy(_vU).applyMatrix4(_invModelRot).normalize();
       tabletopEU.uCamBLocal.value.copy(_vB).applyMatrix4(_invModelRot).normalize();
       _localFwd.copy(tabletopEU.uCamBLocal.value).negate();
-      tabletopEU.uSunDirLocal.value.copy(sunDirWorld).applyMatrix4(_invModelRot).normalize();
       tabletopEU.uWorldScale.value = baseScale * holder.scale.x;
 
       const seq = stNow.seq ?? stNow.p;
